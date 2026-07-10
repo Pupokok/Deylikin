@@ -48,18 +48,43 @@ def is_phone_confirmation_text(text: str) -> bool:
     return text == "Да, номер верный"
 
 
+def looks_like_account_choice(text: str) -> bool:
+    stripped = (text or "").strip()
+    if not stripped:
+        return False
+    return stripped.startswith(("1.", "2.", "3.", "4.", "5.", "6.", "7.", "8.", "9."))
+
+
 def store_driver(user_id: int, driver):
     ACTIVE_DRIVERS[user_id] = driver
 
 
-async def release_driver(user_id: int):
-    driver = ACTIVE_DRIVERS.pop(user_id, None)
+async def close_driver_instance(driver):
     if driver is None:
         return
     try:
         await asyncio.to_thread(driver.quit)
     except Exception:
         pass
+    try:
+        service = getattr(driver, "service", None)
+        if service is not None:
+            await asyncio.to_thread(service.stop)
+    except Exception:
+        pass
+
+
+async def release_driver(user_id: int):
+    driver = ACTIVE_DRIVERS.pop(user_id, None)
+    await close_driver_instance(driver)
+
+
+async def release_driver_from_state(state: FSMContext):
+    data = await state.get_data()
+    driver = data.get("driver")
+    await close_driver_instance(driver)
+    if "driver" in data:
+        await state.update_data(driver=None)
 
 
 async def safe_edit_or_answer(progress_message: Message, fallback_message: Message, text: str):
@@ -67,6 +92,23 @@ async def safe_edit_or_answer(progress_message: Message, fallback_message: Messa
         await progress_message.edit_text(text)
     except TelegramBadRequest:
         await fallback_message.answer(text, reply_markup=kb_back_only)
+
+
+async def resolve_next_step(driver, retries: int = 4, delay: float = 0.5) -> str | None:
+    next_step = await asyncio.to_thread(kin.finish_after_login, driver)
+    if next_step is not None:
+        return next_step
+
+    for _ in range(retries):
+        await asyncio.sleep(delay)
+        next_step = await asyncio.to_thread(kin.finish_after_login, driver)
+        if next_step is not None:
+            return next_step
+    return None
+
+
+async def state_is(state: FSMContext, expected_state: str) -> bool:
+    return await state.get_state() == expected_state
 
 
 async def send_account_selection(message: Message, state: FSMContext, driver) -> bool:
@@ -126,7 +168,7 @@ async def process_phone_next_step(message: Message, state: FSMContext, driver, n
         await state.clear()
         await message.answer(
             "Для этого профиля Кинопоиска сначала нужно вручную установить PIN-код в браузере. "
-            "Я закрыл браузерную сессию. Сначала настройте PIN, потом запустите вход еще раз.",
+            "Браузер был закрыт. Сначала настройте PIN, потом запустите вход еще раз.",
             reply_markup=kb_client_main,
         )
         return True
@@ -142,12 +184,21 @@ async def process_phone_next_step(message: Message, state: FSMContext, driver, n
         return True
 
     if next_step == "subscription_required":
+        is_amediateka_required = kin.is_amediateka_required_page(driver)
+        await release_driver(message.from_user.id)
         await state.clear()
-        await message.answer(
-            "Вход выполнен, но на этом аккаунте нет активной подписки для просмотра. "
-            "На странице доступна кнопка «Подключить и смотреть».",
-            reply_markup=kb_client_main,
-        )
+        if is_amediateka_required:
+            await message.answer(
+                "Вход выполнен, но для этого сериала нужна подписка Амедиатеки. "
+                "Браузер был закрыт, чтобы не держать лишнюю память.",
+                reply_markup=kb_client_main,
+            )
+        else:
+            await message.answer(
+                "Вход выполнен, но на этом аккаунте нет активной подписки для просмотра. "
+                "Браузер был закрыт, чтобы не держать лишнюю память.",
+                reply_markup=kb_client_main,
+            )
         return True
 
     return False
@@ -177,6 +228,7 @@ async def start(message: Message):
 @router.message(F.text == "Вернуться в главное меню")
 async def cancel_main(message: Message, state: FSMContext):
     await release_driver(message.from_user.id)
+    await release_driver_from_state(state)
     await state.clear()
     await message.answer("Вы в главном меню", reply_markup=kb_client_main)
 
@@ -213,6 +265,9 @@ async def req_passw(message: Message, state: FSMContext):
     await state.update_data(email_mes=message.text)
     dt = await state.get_data()
     driver = await asyncio.to_thread(kin.open_film, dt["url_mes"])
+    if not await state_is(state, LogState.email.state):
+        await close_driver_instance(driver)
+        return
     store_driver(message.from_user.id, driver)
     await state.update_data(driver=driver)
     await message.answer("Введите пароль", reply_markup=kb_back_only)
@@ -241,6 +296,13 @@ async def one_time_code(message: Message, state: FSMContext):
 async def phone(message: Message, state: FSMContext):
     text = message.text or ""
     if looks_like_phone_code(text):
+        await message.answer("Сейчас нужен номер телефона, а код из 6 цифр пока отправлять не нужно.", reply_markup=kb_back_only)
+        return
+    if looks_like_pin(text):
+        await message.answer("Сейчас нужен номер телефона, а не PIN-код.", reply_markup=kb_back_only)
+        return
+    if looks_like_account_choice(text):
+        await message.answer("Сейчас еще рано выбирать аккаунт. Сначала введите номер телефона.", reply_markup=kb_back_only)
         return
     if not looks_like_phone(text):
         await message.answer(
@@ -262,6 +324,21 @@ async def phone(message: Message, state: FSMContext):
 async def phone_confirm(message: Message, state: FSMContext):
     text = (message.text or "").strip()
     if looks_like_phone_code(text):
+        await message.answer("Сначала подтвердите номер кнопкой ниже. Код понадобится на следующем шаге.", reply_markup=kb_phone_confirm)
+        return
+    if looks_like_pin(text):
+        await message.answer("Сейчас нужен ответ по номеру телефона, а не PIN-код.", reply_markup=kb_phone_confirm)
+        return
+    if looks_like_account_choice(text):
+        await message.answer("Сейчас еще не шаг выбора аккаунта. Сначала подтвердите номер.", reply_markup=kb_phone_confirm)
+        return
+    if looks_like_phone(text):
+        normalized_phone = normalize_phone_for_login(text)
+        await state.update_data(phone=normalized_phone)
+        await message.answer(
+            f"Понял новый номер. Проверьте: `{format_phone_for_display(normalized_phone)}`\n\nВсе верно?",
+            reply_markup=kb_phone_confirm,
+        )
         return
     if text == "Нет, ввести заново":
         await message.answer("Введите номер телефона еще раз", reply_markup=kb_back_only)
@@ -276,9 +353,16 @@ async def phone_confirm(message: Message, state: FSMContext):
     await state.set_state(LogState.phone_wait)
     await message.answer("Открываю страницу и ввожу номер...", reply_markup=kb_back_only)
     driver = await asyncio.to_thread(kin.open_film, dt["url_mes"])
+    if not await state_is(state, LogState.phone_wait.state):
+        await close_driver_instance(driver)
+        return
     store_driver(message.from_user.id, driver)
     await state.update_data(driver=driver)
     next_step = await asyncio.to_thread(kin.log_in_phone, driver, dt["phone"])
+    if not await state_is(state, LogState.phone_wait.state):
+        await release_driver(message.from_user.id)
+        await release_driver_from_state(state)
+        return
 
     if not await process_phone_next_step(message, state, driver, next_step):
         await message.answer("Не удалось определить следующий шаг после ввода номера", reply_markup=kb_back_only)
@@ -298,6 +382,15 @@ async def phone_captcha(message: Message, state: FSMContext):
         return
 
     user_text = (message.text or "").strip()
+    if looks_like_phone_code(user_text):
+        await message.answer("Сейчас нужен текст с картинки или слово `готово`, если вы уже ввели фразу в браузере вручную.", reply_markup=kb_back_only)
+        return
+    if looks_like_pin(user_text):
+        await message.answer("Сейчас нужен текст с картинки, а не PIN-код.", reply_markup=kb_back_only)
+        return
+    if looks_like_account_choice(user_text):
+        await message.answer("Сейчас еще не шаг выбора аккаунта. Сначала нужно пройти капчу.", reply_markup=kb_back_only)
+        return
     if user_text and user_text.lower() != "готово":
         await message.answer("Ввожу фразу в браузере и продолжаю...", reply_markup=kb_back_only)
         next_step = await asyncio.to_thread(kin.submit_image_captcha, driver, user_text)
@@ -314,6 +407,12 @@ async def phone_password(message: Message, state: FSMContext):
     if looks_like_phone_code(message.text or ""):
         await message.answer("Сейчас нужен пароль, а не код подтверждения.", reply_markup=kb_back_only)
         return
+    if looks_like_pin(message.text or ""):
+        await message.answer("Сейчас нужен пароль, а не PIN-код профиля.", reply_markup=kb_back_only)
+        return
+    if looks_like_account_choice(message.text or ""):
+        await message.answer("Сейчас еще не шаг выбора аккаунта. Сначала нужен пароль.", reply_markup=kb_back_only)
+        return
 
     await state.update_data(pssw_phone=message.text)
     dt = await state.get_data()
@@ -329,11 +428,25 @@ async def phone_password(message: Message, state: FSMContext):
 
 @router.message(LogState.code_ph)
 async def phone_code(message: Message, state: FSMContext):
-    if not looks_like_phone_code(message.text or ""):
+    incoming_text = message.text or ""
+    if looks_like_pin(incoming_text):
+        await message.answer("Сейчас нужен код подтверждения из 6 цифр, а не PIN-код из 4 цифр.", reply_markup=kb_back_only)
+        return
+    if looks_like_phone(incoming_text):
+        await message.answer("Сейчас уже жду код подтверждения из 6 цифр, а не номер телефона.", reply_markup=kb_back_only)
+        return
+    if looks_like_account_choice(incoming_text):
+        await message.answer("Сначала завершите шаг с кодом подтверждения, потом уже будем выбирать аккаунт.", reply_markup=kb_back_only)
+        return
+    if is_phone_confirmation_text(incoming_text) or incoming_text == "Нет, ввести заново":
+        await message.answer("Сейчас уже идет шаг кода подтверждения. Отправьте код из 6 цифр.", reply_markup=kb_back_only)
+        return
+    if not looks_like_phone_code(incoming_text):
+        await message.answer("Введите код подтверждения из 6 цифр.", reply_markup=kb_back_only)
         return
 
     progress_message = await message.answer("Пробую завершить вход по коду...", reply_markup=kb_back_only)
-    await state.update_data(one_code_phone=message.text)
+    await state.update_data(one_code_phone=incoming_text)
     dt = await state.get_data()
     driver = dt.get("driver")
     if driver is None:
@@ -342,11 +455,7 @@ async def phone_code(message: Message, state: FSMContext):
 
     next_step = await asyncio.to_thread(kin.login_code_phone, driver, dt["one_code_phone"])
     if next_step is None:
-        for _ in range(4):
-            await asyncio.sleep(0.5)
-            next_step = await asyncio.to_thread(kin.finish_after_login, driver)
-            if next_step is not None:
-                break
+        next_step = await resolve_next_step(driver)
     if next_step in {"account_select", "profile_pin", "watch", "subscription_required"}:
         await safe_edit_or_answer(progress_message, message, "Код подтверждения принят.")
     if not await process_phone_next_step(message, state, driver, next_step):
@@ -367,6 +476,18 @@ async def account_select(message: Message, state: FSMContext):
 
     selected = next((account for account in accounts if account["label"] == message.text), None)
     if selected is None:
+        if looks_like_phone_code(message.text or ""):
+            await message.answer(
+                "Сейчас нужно выбрать Яндекс-аккаунт кнопкой из списка, а не отправлять код.",
+                reply_markup=kb_accounts([a["label"] for a in accounts]),
+            )
+            return
+        if looks_like_pin(message.text or ""):
+            await message.answer(
+                "Сейчас нужно выбрать Яндекс-аккаунт кнопкой из списка, а не вводить PIN-код.",
+                reply_markup=kb_accounts([a["label"] for a in accounts]),
+            )
+            return
         await message.answer(
             "Выберите аккаунт кнопкой из списка.",
             reply_markup=kb_accounts([a["label"] for a in accounts]),
@@ -378,11 +499,7 @@ async def account_select(message: Message, state: FSMContext):
     if next_step is None:
         next_step = await asyncio.to_thread(kin.recover_after_account_select, driver)
     if next_step is None:
-        for _ in range(4):
-            await asyncio.sleep(0.5)
-            next_step = await asyncio.to_thread(kin.finish_after_login, driver)
-            if next_step is not None:
-                break
+        next_step = await resolve_next_step(driver)
 
     if not await process_account_next_step(message, state, driver, next_step):
         await message.answer("Не удалось продолжить после выбора аккаунта", reply_markup=kb_back_only)
@@ -390,11 +507,21 @@ async def account_select(message: Message, state: FSMContext):
 
 @router.message(LogState.profile_pin)
 async def profile_pin(message: Message, state: FSMContext):
-    if not looks_like_pin(message.text or ""):
+    incoming_text = message.text or ""
+    if looks_like_phone_code(incoming_text):
+        await message.answer("Сейчас нужен PIN-код профиля из 4 цифр, а не код подтверждения из 6 цифр.", reply_markup=kb_back_only)
+        return
+    if looks_like_phone(incoming_text):
+        await message.answer("Сейчас нужен PIN-код профиля из 4 цифр, а не номер телефона.", reply_markup=kb_back_only)
+        return
+    if looks_like_account_choice(incoming_text):
+        await message.answer("Шаг выбора аккаунта уже пройден. Сейчас нужен PIN-код профиля из 4 цифр.", reply_markup=kb_back_only)
+        return
+    if not looks_like_pin(incoming_text):
         await message.answer("Введите PIN-код из 4 цифр.", reply_markup=kb_back_only)
         return
 
-    await state.update_data(profile_pin=message.text)
+    await state.update_data(profile_pin=incoming_text)
     dt = await state.get_data()
     driver = dt.get("driver")
     if driver is None:
@@ -406,5 +533,7 @@ async def profile_pin(message: Message, state: FSMContext):
         await message.answer("PIN-код не подошел. Введите PIN-код еще раз.", reply_markup=kb_back_only)
         await state.set_state(LogState.profile_pin)
     else:
+        if next_step is None:
+            next_step = await resolve_next_step(driver)
         if not await process_phone_next_step(message, state, driver, next_step):
             await message.answer("Не удалось пройти PIN-код профиля", reply_markup=kb_back_only)

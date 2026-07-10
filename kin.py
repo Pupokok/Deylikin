@@ -56,7 +56,7 @@ def visible_elements_count(driver, by, value):
 def get_body_text(driver):
     try:
         return driver.find_element(By.TAG_NAME, "body").text
-    except WebDriverException:
+    except Exception:
         return ""
 
 
@@ -65,12 +65,95 @@ def body_contains_any(driver, phrases):
     return any(phrase.lower() in body_text for phrase in phrases)
 
 
+def text_contains_any(text, phrases):
+    lowered = (text or "").lower()
+    return any(phrase.lower() in lowered for phrase in phrases)
+
+
+def get_current_url(driver):
+    try:
+        return driver.current_url
+    except WebDriverException:
+        return ""
+
+
+def has_visible_text_button(driver, texts):
+    for text in texts:
+        if visible_element_exists(driver, By.XPATH, f"//button[contains(., '{text}')]"):
+            return True
+        if visible_element_exists(driver, By.XPATH, f"//a[contains(., '{text}')]"):
+            return True
+    return False
+
+
+def is_account_selection_screen(driver, current_url, body_text):
+    if "passport.yandex.ru" not in current_url:
+        return False
+    if "auth/suggest" in current_url:
+        return True
+    if text_contains_any(body_text, ["Р’С‹Р±РµСЂРёС‚Рµ Р°РєРєР°СѓРЅС‚", "РќР°С€Р»Рё РЅРµСЃРєРѕР»СЊРєРѕ СЃ СЌС‚РёРјРё РґР°РЅРЅС‹РјРё"]):
+        if has_visible_text_button(driver, ["РќРµС‚ РЅСѓР¶РЅРѕРіРѕ Р°РєРєР°СѓРЅС‚Р°"]):
+            return True
+        if extract_accounts(driver):
+            return True
+    return False
+
+
+def is_profile_selection_screen(current_url, body_text):
+    if "/profiles" in current_url and "passport.yandex.ru" not in current_url:
+        return True
+    return text_contains_any(body_text, ["РђРґРјРёРЅРёСЃС‚СЂР°С‚РѕСЂ", "РџСЂРёРіР»Р°СЃРёС‚СЊ РІ СЃРµРјСЊСЋ"])
+
+
+def is_profile_pin_setup_screen(driver, current_url, body_text):
+    return (
+        "passport.yandex.ru" not in current_url
+        and text_contains_any(body_text, ["РЈСЃС‚Р°РЅРѕРІРёС‚Рµ РџРРќ-РєРѕРґ", "РЈСЃС‚Р°РЅРѕРІРёС‚Рµ PIN-РєРѕРґ"])
+        and has_visible_text_button(driver, ["РЈСЃС‚Р°РЅРѕРІРёС‚СЊ", "РќРµ РЅСѓР¶РЅРѕ"])
+    )
+
+
+def is_profile_pin_screen(current_url, body_text, driver):
+    return (
+        "adultPinCodeModal" in current_url
+        or text_contains_any(body_text, ["Р’РІРµРґРёС‚Рµ РџРРќ-РєРѕРґ", "Р’РІРµРґРёС‚Рµ РїРёРЅ-РєРѕРґ"])
+        or visible_elements_count(driver, By.CSS_SELECTOR, "input[aria-label='Р’РІРµРґРёС‚Рµ РїРёРЅ-РєРѕРґ']") == 4
+        or visible_elements_count(driver, By.CSS_SELECTOR, "input[inputmode='numeric'][maxlength='1']") == 4
+    )
+
+
+def is_watch_screen(driver, current_url, body_text):
+    if "/player/" in current_url or "fullscreen" in current_url:
+        return True
+    if "hd.kinopoisk.ru/film/" not in current_url:
+        return False
+    if is_subscription_required_page(driver):
+        return False
+    if element_exists(driver, By.CSS_SELECTOR, "[data-tid='OfferButton']"):
+        return True
+    if element_exists(driver, By.CLASS_NAME, "watch-online-button"):
+        return True
+    if has_visible_text_button(driver, ["РЎРјРѕС‚СЂРµС‚СЊ С„РёР»СЊРј", "РџСЂРѕРґРѕР»Р¶РёС‚СЊ РїСЂРѕСЃРјРѕС‚СЂ", "РЎРјРѕС‚СЂРµС‚СЊ"]):
+        return True
+    return text_contains_any(body_text, ["РџСЂРѕРґРѕР»Р¶РёС‚СЊ РїСЂРѕСЃРјРѕС‚СЂ", "РЎРјРѕС‚СЂРµС‚СЊ С„РёР»СЊРј"])
+
+
 def is_subscription_required_page(driver):
     phrases = [
         "Подключить и смотреть",
         "Мультиподписка Яндекс Плюс",
         "Первый месяц за 1",
         "Подключится сразу, продлевается автоматически",
+    ]
+    return body_contains_any(driver, phrases)
+
+
+def is_amediateka_required_page(driver):
+    phrases = [
+        "Сериал Амедиатеки",
+        "Мультиподписка Плюс с Амедиатекой",
+        "Плюс с Амедиатекой",
+        "Амедиатеки",
     ]
     return body_contains_any(driver, phrases)
 
@@ -102,6 +185,10 @@ def click_watch_button(driver):
         (By.CSS_SELECTOR, "[data-tid='OfferButton']"),
         (By.XPATH, "//button[contains(., 'Смотреть фильм')]"),
         (By.XPATH, "//a[contains(., 'Смотреть фильм')]"),
+        (By.XPATH, "//button[contains(., 'Смотреть сериал')]"),
+        (By.XPATH, "//a[contains(., 'Смотреть сериал')]"),
+        (By.XPATH, "//button[contains(., 'Продолжить просмотр')]"),
+        (By.XPATH, "//a[contains(., 'Продолжить просмотр')]"),
     ]
 
     for by, value in selectors:
@@ -122,7 +209,7 @@ def click_watch_button(driver):
             except Exception:
                 continue
 
-    if click_any_text_button(driver, ["Смотреть фильм", "Продолжить просмотр", "Смотреть"], timeout=2):
+    if click_any_text_button(driver, ["Смотреть фильм", "Смотреть сериал", "Продолжить просмотр", "Смотреть"], timeout=2):
         logging.info("Watch button clicked by text fallback.")
         return True
 
@@ -170,19 +257,41 @@ def captcha(driver):
 
 def window_promo(driver):
     promo_selectors = [
-        (By.CLASS_NAME, "styles_root__EjoL7"),
         (By.CSS_SELECTOR, "button[aria-label='Закрыть']"),
         (By.CSS_SELECTOR, "[data-tid='close-button']"),
+        (By.XPATH, "//button[contains(@class, 'close')]"),
+        (By.XPATH, "//*[@role='dialog']//button[contains(@aria-label, 'Закрыть')]"),
+        (By.XPATH, "//*[@role='dialog']//*[name()='svg']/ancestor::button[1]"),
+        (By.XPATH, "//*[contains(@class, 'styles_root')]//*[name()='svg']/ancestor::button[1]"),
+        (By.XPATH, "//div[contains(@class, 'styles_root')]//*[contains(@class, 'styles_close')]"),
     ]
 
     for by, value in promo_selectors:
         try:
             cross = WebDriverWait(driver, 2).until(EC.element_to_be_clickable((by, value)))
+            driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", cross)
             cross.click()
             logging.info("Promo window closed.")
             return True
         except (TimeoutException, ElementNotInteractableException, WebDriverException):
             continue
+
+    try:
+        dialogs = driver.find_elements(By.XPATH, "//*[@role='dialog']")
+        for dialog in dialogs:
+            if not dialog.is_displayed():
+                continue
+            close_buttons = dialog.find_elements(By.XPATH, ".//button")
+            for button in close_buttons:
+                try:
+                    driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", button)
+                    driver.execute_script("arguments[0].click();", button)
+                    logging.info("Promo window closed by dialog fallback.")
+                    return True
+                except Exception:
+                    continue
+    except WebDriverException:
+        pass
 
     logging.info("Promo window not shown.")
     return True
@@ -384,14 +493,13 @@ def wait_after_captcha_submit(driver, attempts=12, delay=0.5):
 def detect_flow_step(driver, timeout=6):
     end_time = time() + timeout
     while time() < end_time:
-        try:
-            current_url = driver.current_url
-        except WebDriverException:
+        current_url = get_current_url(driver)
+        if not current_url:
             return None
 
         if len(driver.window_handles) > 1:
             driver.switch_to.window(driver.window_handles[-1])
-            current_url = driver.current_url
+            current_url = get_current_url(driver)
 
         body_text = get_body_text(driver)
 
@@ -401,16 +509,16 @@ def detect_flow_step(driver, timeout=6):
         if "auth/password" in current_url or visible_element_exists(driver, By.ID, "passp-field-passwd"):
             return "password"
 
-        if "Установите ПИН-код" in body_text or "Установите PIN-код" in body_text:
+        if is_account_selection_screen(driver, current_url, body_text):
+            return "account_select"
+
+        if is_profile_pin_setup_screen(driver, current_url, body_text):
             return "profile_pin_setup"
 
-        if (
-            "adultPinCodeModal" in current_url
-            or "Введите ПИН-код" in body_text
-            or "Введите пин-код" in body_text
-            or visible_elements_count(driver, By.CSS_SELECTOR, "input[aria-label='Введите пин-код']") == 4
-            or visible_elements_count(driver, By.CSS_SELECTOR, "input[inputmode='numeric'][maxlength='1']") == 4
-        ):
+        if text_contains_any(body_text, ["для выхода из детского раздела"]) and has_visible_text_button(driver, ["Установить", "Не нужно"]):
+            return "profile_pin_setup"
+
+        if is_profile_pin_screen(current_url, body_text, driver):
             return "profile_pin"
 
         if "webauthn-reg/start" in current_url or "РҐРѕС‚РёС‚Рµ РІС…РѕРґРёС‚СЊ РїРѕ Р»РёС†Сѓ" in body_text:
@@ -434,21 +542,8 @@ def detect_flow_step(driver, timeout=6):
         ):
             return "code"
 
-        if "/profiles" in current_url or "Администратор" in body_text:
+        if is_profile_selection_screen(current_url, body_text):
             return "profile_select"
-
-        if (
-            "auth/suggest" in current_url
-            or "Выберите аккаунт" in body_text
-            or "Нашли несколько с этими данными" in body_text
-        ):
-            return "account_select"
-
-        if "webauthn-reg/start" in current_url or "Хотите входить по лицу" in body_text:
-            return "skip_biometry"
-
-        if "identification-promo-start" in current_url or "Не сейчас" in body_text:
-            return "skip_identification"
 
         if (
             visible_element_exists(driver, By.ID, "passp-field-phone")
@@ -462,11 +557,8 @@ def detect_flow_step(driver, timeout=6):
         if "hd.kinopoisk.ru/film/" in current_url and is_subscription_required_page(driver):
             return "subscription_required"
 
-        if element_exists(driver, By.CSS_SELECTOR, "[data-tid='OfferButton']") or element_exists(driver, By.CLASS_NAME, "watch-online-button"):
+        if is_watch_screen(driver, current_url, body_text):
             return "watch"
-
-        if "/player/" in current_url or "fullscreen" in current_url:
-            return "started"
 
         sleep(0.5)
 
@@ -737,24 +829,20 @@ def finish_after_login(driver, profile_pin=None):
             return None
         elif step == "subscription_required":
             return "subscription_required"
-        elif step == "started":
-            return "watch"
         elif step == "image_captcha":
             return "image_captcha"
         elif step in {"password", "code"}:
             return step
         else:
-            try:
-                current_url = driver.current_url
-            except WebDriverException:
-                current_url = ""
+            current_url = get_current_url(driver)
+            body_text = get_body_text(driver)
 
-            if "hd.kinopoisk.ru/film/" in current_url:
-                if is_subscription_required_page(driver):
-                    return "subscription_required"
+            if is_subscription_required_page(driver):
+                return "subscription_required"
+            if is_watch_screen(driver, current_url, body_text):
                 if click_watch_button(driver):
                     return "watch"
-                return "watch"
+                return None
 
             accounts = extract_accounts(driver)
             if accounts:
