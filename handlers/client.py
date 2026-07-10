@@ -1,4 +1,5 @@
 import asyncio
+import time
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
@@ -13,6 +14,8 @@ from utils.states import LogState
 
 router = Router()
 ACTIVE_DRIVERS: dict[int, object] = {}
+EMAIL_LOGIN_TAP_LIMIT = 3
+EMAIL_LOGIN_COOLDOWN_SECONDS = 20
 
 
 def normalize_digits(text: str) -> str:
@@ -109,6 +112,15 @@ async def resolve_next_step(driver, retries: int = 4, delay: float = 0.5) -> str
 
 async def state_is(state: FSMContext, expected_state: str) -> bool:
     return await state.get_state() == expected_state
+
+
+def login_step_blocked(data: dict) -> bool:
+    return time.time() < float(data.get("login_blocked_until", 0))
+
+
+def login_block_remaining(data: dict) -> int:
+    remaining = int(float(data.get("login_blocked_until", 0)) - time.time())
+    return max(remaining, 0)
 
 
 async def send_account_selection(message: Message, state: FSMContext, driver) -> bool:
@@ -250,14 +262,49 @@ async def view(message: Message, state: FSMContext):
     await state.set_state(LogState.login)
 
 
-@router.message(LogState.login, (F.text == "По email/login") | (F.text == "По телефону"))
+@router.message(LogState.login)
 async def but_text(message: Message, state: FSMContext):
-    if message.text == "По email/login":
-        await message.answer("Введите email или логин", reply_markup=kb_back_only)
-        await state.set_state(LogState.email)
-    elif message.text == "По телефону":
+    text = (message.text or "").strip()
+    data = await state.get_data()
+
+    if login_step_blocked(data):
+        await message.answer(
+            f"Хватит тыкать. Подождите {login_block_remaining(data)} сек. перед следующей попыткой.",
+            reply_markup=kb_log_in,
+        )
+        return
+
+    if data.get("login_blocked_until") and not login_step_blocked(data):
+        await state.update_data(email_login_taps=0, login_blocked_until=0)
+        data = await state.get_data()
+
+    if text == "По email/login":
+        email_taps = int(data.get("email_login_taps", 0)) + 1
+        updates = {"email_login_taps": email_taps}
+
+        if email_taps > EMAIL_LOGIN_TAP_LIMIT:
+            updates["login_blocked_until"] = time.time() + EMAIL_LOGIN_COOLDOWN_SECONDS
+            await state.update_data(**updates)
+            await message.answer(
+                f"Вход по email/login пока в разработке. Хватит тыкать, подождите {EMAIL_LOGIN_COOLDOWN_SECONDS} сек.",
+                reply_markup=kb_log_in,
+            )
+            return
+
+        await state.update_data(**updates)
+        await message.answer("Вход по email/login пока в разработке.", reply_markup=kb_log_in)
+        return
+
+    if text == "По телефону":
+        await state.update_data(email_login_taps=0, login_blocked_until=0)
         await message.answer("Введите номер телефона", reply_markup=kb_back_only)
         await state.set_state(LogState.phone)
+        return
+
+    await message.answer(
+        "Выберите способ входа: `По телефону` или `По email/login`.",
+        reply_markup=kb_log_in,
+    )
 
 
 @router.message(LogState.email)

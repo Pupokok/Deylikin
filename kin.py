@@ -91,8 +91,8 @@ def is_account_selection_screen(driver, current_url, body_text):
         return False
     if "auth/suggest" in current_url:
         return True
-    if text_contains_any(body_text, ["Р’С‹Р±РµСЂРёС‚Рµ Р°РєРєР°СѓРЅС‚", "РќР°С€Р»Рё РЅРµСЃРєРѕР»СЊРєРѕ СЃ СЌС‚РёРјРё РґР°РЅРЅС‹РјРё"]):
-        if has_visible_text_button(driver, ["РќРµС‚ РЅСѓР¶РЅРѕРіРѕ Р°РєРєР°СѓРЅС‚Р°"]):
+    if text_contains_any(body_text, ["Выберите аккаунт", "Нашли несколько с этими данными"]):
+        if has_visible_text_button(driver, ["Нет нужного аккаунта"]):
             return True
         if extract_accounts(driver):
             return True
@@ -102,22 +102,22 @@ def is_account_selection_screen(driver, current_url, body_text):
 def is_profile_selection_screen(current_url, body_text):
     if "/profiles" in current_url and "passport.yandex.ru" not in current_url:
         return True
-    return text_contains_any(body_text, ["РђРґРјРёРЅРёСЃС‚СЂР°С‚РѕСЂ", "РџСЂРёРіР»Р°СЃРёС‚СЊ РІ СЃРµРјСЊСЋ"])
+    return text_contains_any(body_text, ["Администратор", "Пригласить в семью"])
 
 
 def is_profile_pin_setup_screen(driver, current_url, body_text):
     return (
         "passport.yandex.ru" not in current_url
-        and text_contains_any(body_text, ["РЈСЃС‚Р°РЅРѕРІРёС‚Рµ РџРРќ-РєРѕРґ", "РЈСЃС‚Р°РЅРѕРІРёС‚Рµ PIN-РєРѕРґ"])
-        and has_visible_text_button(driver, ["РЈСЃС‚Р°РЅРѕРІРёС‚СЊ", "РќРµ РЅСѓР¶РЅРѕ"])
+        and text_contains_any(body_text, ["Установите ПИН-код", "Установите PIN-код"])
+        and has_visible_text_button(driver, ["Установить", "Не нужно"])
     )
 
 
 def is_profile_pin_screen(current_url, body_text, driver):
     return (
         "adultPinCodeModal" in current_url
-        or text_contains_any(body_text, ["Р’РІРµРґРёС‚Рµ РџРРќ-РєРѕРґ", "Р’РІРµРґРёС‚Рµ РїРёРЅ-РєРѕРґ"])
-        or visible_elements_count(driver, By.CSS_SELECTOR, "input[aria-label='Р’РІРµРґРёС‚Рµ РїРёРЅ-РєРѕРґ']") == 4
+        or text_contains_any(body_text, ["Введите ПИН-код", "Введите пин-код"])
+        or visible_elements_count(driver, By.CSS_SELECTOR, "input[aria-label='Введите пин-код']") == 4
         or visible_elements_count(driver, By.CSS_SELECTOR, "input[inputmode='numeric'][maxlength='1']") == 4
     )
 
@@ -133,9 +133,9 @@ def is_watch_screen(driver, current_url, body_text):
         return True
     if element_exists(driver, By.CLASS_NAME, "watch-online-button"):
         return True
-    if has_visible_text_button(driver, ["РЎРјРѕС‚СЂРµС‚СЊ С„РёР»СЊРј", "РџСЂРѕРґРѕР»Р¶РёС‚СЊ РїСЂРѕСЃРјРѕС‚СЂ", "РЎРјРѕС‚СЂРµС‚СЊ"]):
+    if has_visible_text_button(driver, ["Смотреть фильм", "Продолжить просмотр", "Смотреть"]):
         return True
-    return text_contains_any(body_text, ["РџСЂРѕРґРѕР»Р¶РёС‚СЊ РїСЂРѕСЃРјРѕС‚СЂ", "РЎРјРѕС‚СЂРµС‚СЊ С„РёР»СЊРј"])
+    return text_contains_any(body_text, ["Продолжить просмотр", "Смотреть фильм"])
 
 
 def is_subscription_required_page(driver):
@@ -521,10 +521,10 @@ def detect_flow_step(driver, timeout=6):
         if is_profile_pin_screen(current_url, body_text, driver):
             return "profile_pin"
 
-        if "webauthn-reg/start" in current_url or "РҐРѕС‚РёС‚Рµ РІС…РѕРґРёС‚СЊ РїРѕ Р»РёС†Сѓ" in body_text:
+        if "webauthn-reg/start" in current_url or "Хотите входить по лицу" in body_text:
             return "skip_biometry"
 
-        if "identification-promo-start" in current_url or "РќРµ СЃРµР№С‡Р°СЃ" in body_text:
+        if "identification-promo-start" in current_url or "Не сейчас" in body_text:
             return "skip_identification"
 
         visible_code_inputs = visible_elements_count(
