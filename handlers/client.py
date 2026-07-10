@@ -97,6 +97,13 @@ async def safe_edit_or_answer(progress_message: Message, fallback_message: Messa
         await fallback_message.answer(text, reply_markup=kb_back_only)
 
 
+async def ensure_driver(message: Message, driver) -> bool:
+    if driver is not None:
+        return True
+    await message.answer("Сессия браузера потеряна. Начните вход заново.", reply_markup=kb_client_main)
+    return False
+
+
 async def resolve_next_step(driver, retries: int = 4, delay: float = 0.5) -> str | None:
     next_step = await asyncio.to_thread(kin.finish_after_login, driver)
     if next_step is not None:
@@ -123,6 +130,10 @@ def login_block_remaining(data: dict) -> int:
     return max(remaining, 0)
 
 
+def account_labels(accounts: list[dict]) -> list[str]:
+    return [account["label"] for account in accounts]
+
+
 async def send_account_selection(message: Message, state: FSMContext, driver) -> bool:
     accounts = await asyncio.to_thread(kin.extract_accounts, driver)
     if not accounts:
@@ -132,7 +143,7 @@ async def send_account_selection(message: Message, state: FSMContext, driver) ->
     await state.update_data(accounts=accounts)
     await message.answer(
         "Сейчас выбираем именно Яндекс-аккаунт, не профиль Кинопоиска.\n\nВыберите аккаунт",
-        reply_markup=kb_accounts([account["label"] for account in accounts]),
+        reply_markup=kb_accounts(account_labels(accounts)),
     )
     await state.set_state(LogState.account_select)
     return True
@@ -424,8 +435,7 @@ async def phone_wait(message: Message):
 async def phone_captcha(message: Message, state: FSMContext):
     dt = await state.get_data()
     driver = dt.get("driver")
-    if driver is None:
-        await message.answer("Сессия браузера потеряна. Начните вход заново.", reply_markup=kb_client_main)
+    if not await ensure_driver(message, driver):
         return
 
     user_text = (message.text or "").strip()
@@ -464,8 +474,7 @@ async def phone_password(message: Message, state: FSMContext):
     await state.update_data(pssw_phone=message.text)
     dt = await state.get_data()
     driver = dt.get("driver")
-    if driver is None:
-        await message.answer("Сессия браузера потеряна. Начните вход заново.", reply_markup=kb_client_main)
+    if not await ensure_driver(message, driver):
         return
 
     next_step = await asyncio.to_thread(kin.submit_phone_password, driver, dt["pssw_phone"])
@@ -496,8 +505,7 @@ async def phone_code(message: Message, state: FSMContext):
     await state.update_data(one_code_phone=incoming_text)
     dt = await state.get_data()
     driver = dt.get("driver")
-    if driver is None:
-        await message.answer("Сессия браузера потеряна. Начните вход заново.", reply_markup=kb_client_main)
+    if not await ensure_driver(message, driver):
         return
 
     next_step = await asyncio.to_thread(kin.login_code_phone, driver, dt["one_code_phone"])
@@ -516,9 +524,9 @@ async def account_select(message: Message, state: FSMContext):
     dt = await state.get_data()
     driver = dt.get("driver")
     accounts = dt.get("accounts", [])
+    labels = account_labels(accounts)
 
-    if driver is None:
-        await message.answer("Сессия браузера потеряна. Начните вход заново.", reply_markup=kb_client_main)
+    if not await ensure_driver(message, driver):
         return
 
     selected = next((account for account in accounts if account["label"] == message.text), None)
@@ -526,18 +534,18 @@ async def account_select(message: Message, state: FSMContext):
         if looks_like_phone_code(message.text or ""):
             await message.answer(
                 "Сейчас нужно выбрать Яндекс-аккаунт кнопкой из списка, а не отправлять код.",
-                reply_markup=kb_accounts([a["label"] for a in accounts]),
+                reply_markup=kb_accounts(labels),
             )
             return
         if looks_like_pin(message.text or ""):
             await message.answer(
                 "Сейчас нужно выбрать Яндекс-аккаунт кнопкой из списка, а не вводить PIN-код.",
-                reply_markup=kb_accounts([a["label"] for a in accounts]),
+                reply_markup=kb_accounts(labels),
             )
             return
         await message.answer(
             "Выберите аккаунт кнопкой из списка.",
-            reply_markup=kb_accounts([a["label"] for a in accounts]),
+            reply_markup=kb_accounts(labels),
         )
         return
 
@@ -571,8 +579,7 @@ async def profile_pin(message: Message, state: FSMContext):
     await state.update_data(profile_pin=incoming_text)
     dt = await state.get_data()
     driver = dt.get("driver")
-    if driver is None:
-        await message.answer("Сессия браузера потеряна. Начните вход заново.", reply_markup=kb_client_main)
+    if not await ensure_driver(message, driver):
         return
 
     next_step = await asyncio.to_thread(kin.submit_profile_pin, driver, dt["profile_pin"])
