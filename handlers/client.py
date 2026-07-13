@@ -1,5 +1,8 @@
 import asyncio
+import logging
+import re
 import time
+from urllib.parse import urlparse
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
@@ -14,6 +17,7 @@ from utils.states import LogState
 
 router = Router()
 ACTIVE_DRIVERS: dict[int, object] = {}
+ACTIVE_JOBS: dict[int, asyncio.Task] = {}
 EMAIL_LOGIN_TAP_LIMIT = 3
 EMAIL_LOGIN_COOLDOWN_SECONDS = 20
 
@@ -58,6 +62,61 @@ def looks_like_account_choice(text: str) -> bool:
     return stripped.startswith(("1.", "2.", "3.", "4.", "5.", "6.", "7.", "8.", "9."))
 
 
+def normalize_kinopoisk_url(text: str) -> str | None:
+    raw = (text or "").strip()
+    if not raw:
+        return None
+
+    match = re.search(r"(https?://\S+|(?:www\.)?(?:hd\.)?kinopoisk\.ru/\S+)", raw, flags=re.IGNORECASE)
+    if not match:
+        return None
+
+    url = match.group(1).strip(" \t\r\n<>.,)")
+    if not url.startswith(("http://", "https://")):
+        url = f"https://{url}"
+
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"}:
+        return None
+    if "kinopoisk.ru" not in (parsed.netloc or "").lower():
+        return None
+    return url
+
+
+def extract_kinopoisk_url_from_message(message: Message) -> str | None:
+    candidates: list[str] = []
+
+    for raw_text in (getattr(message, "text", None), getattr(message, "caption", None)):
+        if raw_text:
+            candidates.append(raw_text)
+
+    for entity_list_name, source_name in (("entities", "text"), ("caption_entities", "caption")):
+        entity_list = getattr(message, entity_list_name, None) or []
+        source_text = getattr(message, source_name, None) or ""
+        for entity in entity_list:
+            entity_url = getattr(entity, "url", None)
+            if entity_url:
+                candidates.append(entity_url)
+
+            if getattr(entity, "type", None) == "url":
+                offset = int(getattr(entity, "offset", 0))
+                length = int(getattr(entity, "length", 0))
+                fragment = source_text[offset : offset + length]
+                if fragment:
+                    candidates.append(fragment)
+
+    link_preview_options = getattr(message, "link_preview_options", None)
+    preview_url = getattr(link_preview_options, "url", None)
+    if preview_url:
+        candidates.append(preview_url)
+
+    for candidate in candidates:
+        normalized_url = normalize_kinopoisk_url(candidate)
+        if normalized_url:
+            return normalized_url
+    return None
+
+
 def store_driver(user_id: int, driver):
     ACTIVE_DRIVERS[user_id] = driver
 
@@ -82,6 +141,12 @@ async def release_driver(user_id: int):
     await close_driver_instance(driver)
 
 
+async def cancel_user_job(user_id: int):
+    task = ACTIVE_JOBS.pop(user_id, None)
+    if task is not None and not task.done():
+        task.cancel()
+
+
 async def release_driver_from_state(state: FSMContext):
     data = await state.get_data()
     driver = data.get("driver")
@@ -95,6 +160,24 @@ async def safe_edit_or_answer(progress_message: Message, fallback_message: Messa
         await progress_message.edit_text(text)
     except TelegramBadRequest:
         await fallback_message.answer(text, reply_markup=kb_back_only)
+
+
+def start_background_job(user_id: int, coroutine) -> asyncio.Task:
+    task = asyncio.create_task(coroutine)
+    ACTIVE_JOBS[user_id] = task
+
+    def _cleanup(done_task: asyncio.Task):
+        if ACTIVE_JOBS.get(user_id) is done_task:
+            ACTIVE_JOBS.pop(user_id, None)
+
+    task.add_done_callback(_cleanup)
+    return task
+
+
+async def start_background_action(message: Message, state: FSMContext, text: str, coroutine):
+    await state.set_state(LogState.busy)
+    await message.answer(text, reply_markup=kb_back_only)
+    start_background_job(message.from_user.id, coroutine)
 
 
 async def ensure_driver(message: Message, driver) -> bool:
@@ -121,6 +204,10 @@ async def state_is(state: FSMContext, expected_state: str) -> bool:
     return await state.get_state() == expected_state
 
 
+def background_mode_enabled(data: dict) -> bool:
+    return bool(data.get("background_mode"))
+
+
 def login_step_blocked(data: dict) -> bool:
     return time.time() < float(data.get("login_blocked_until", 0))
 
@@ -134,6 +221,10 @@ def account_labels(accounts: list[dict]) -> list[str]:
     return [account["label"] for account in accounts]
 
 
+async def answer_with_accounts(message: Message, text: str, accounts: list[dict]):
+    await message.answer(text, reply_markup=kb_accounts(account_labels(accounts)))
+
+
 async def send_account_selection(message: Message, state: FSMContext, driver) -> bool:
     accounts = await asyncio.to_thread(kin.extract_accounts, driver)
     if not accounts:
@@ -141,9 +232,10 @@ async def send_account_selection(message: Message, state: FSMContext, driver) ->
         return False
 
     await state.update_data(accounts=accounts)
-    await message.answer(
+    await answer_with_accounts(
+        message,
         "Сейчас выбираем именно Яндекс-аккаунт, не профиль Кинопоиска.\n\nВыберите аккаунт",
-        reply_markup=kb_accounts(account_labels(accounts)),
+        accounts,
     )
     await state.set_state(LogState.account_select)
     return True
@@ -238,6 +330,146 @@ async def process_account_next_step(message: Message, state: FSMContext, driver,
     return await process_phone_next_step(message, state, driver, next_step)
 
 
+async def run_phone_login_background(message: Message, state: FSMContext, url: str, phone: str):
+    driver = None
+    try:
+        driver = await asyncio.to_thread(kin.open_film, url, True)
+        if not await state_is(state, LogState.busy.state):
+            await close_driver_instance(driver)
+            return
+
+        store_driver(message.from_user.id, driver)
+        await state.update_data(driver=driver)
+        next_step = await asyncio.to_thread(kin.log_in_phone, driver, phone)
+
+        if not await state_is(state, LogState.busy.state):
+            await release_driver(message.from_user.id)
+            await release_driver_from_state(state)
+            return
+
+        if not await process_phone_next_step(message, state, driver, next_step):
+            await message.answer("Не удалось определить следующий шаг после ввода номера", reply_markup=kb_back_only)
+    except asyncio.CancelledError:
+        if driver is not None:
+            await close_driver_instance(driver)
+        raise
+    except Exception:
+        logging.exception("Background phone login failed")
+        await release_driver(message.from_user.id)
+        await release_driver_from_state(state)
+        await state.clear()
+        if not normalize_kinopoisk_url(url):
+            await message.answer("Ссылка на Кинопоиск распознана неверно. Отправьте полную ссылку еще раз.", reply_markup=kb_client_main)
+        else:
+            await message.answer("Не удалось продолжить вход. Попробуйте еще раз.", reply_markup=kb_client_main)
+
+
+async def run_captcha_background(message: Message, state: FSMContext, driver, user_text: str):
+    try:
+        if user_text and user_text.lower() != "готово":
+            next_step = await asyncio.to_thread(kin.submit_image_captcha, driver, user_text)
+        else:
+            next_step = await asyncio.to_thread(kin.continue_after_manual_step, driver)
+
+        if not await state_is(state, LogState.busy.state):
+            return
+
+        if not await process_phone_next_step(message, state, driver, next_step):
+            await message.answer("Не удалось продолжить после капчи", reply_markup=kb_back_only)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logging.exception("Background captcha handling failed")
+        await message.answer("Не удалось продолжить после капчи", reply_markup=kb_back_only)
+
+
+async def run_phone_password_background(message: Message, state: FSMContext, driver, password: str):
+    try:
+        next_step = await asyncio.to_thread(kin.submit_phone_password, driver, password)
+        if not await state_is(state, LogState.busy.state):
+            return
+
+        if not await process_phone_next_step(message, state, driver, next_step):
+            await message.answer("Не удалось завершить вход по паролю", reply_markup=kb_back_only)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logging.exception("Background phone password failed")
+        await message.answer("Не удалось завершить вход по паролю", reply_markup=kb_back_only)
+
+
+async def run_phone_code_background(
+    message: Message,
+    state: FSMContext,
+    driver,
+    code: str,
+    progress_message: Message,
+):
+    try:
+        next_step = await asyncio.to_thread(kin.login_code_phone, driver, code)
+        if next_step is None:
+            next_step = await resolve_next_step(driver)
+
+        if not await state_is(state, LogState.busy.state):
+            return
+
+        if next_step in {"account_select", "profile_pin", "watch", "subscription_required"}:
+            await safe_edit_or_answer(progress_message, message, "Код подтверждения принят.")
+
+        if not await process_phone_next_step(message, state, driver, next_step):
+            if await send_account_selection(message, state, driver):
+                return
+            await message.answer("Не удалось завершить вход по коду", reply_markup=kb_back_only)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logging.exception("Background phone code failed")
+        await message.answer("Не удалось завершить вход по коду", reply_markup=kb_back_only)
+
+
+async def run_account_select_background(message: Message, state: FSMContext, driver, selected_index: int):
+    try:
+        next_step = await asyncio.to_thread(kin.continue_with_selected_account, driver, selected_index)
+        if next_step is None:
+            next_step = await asyncio.to_thread(kin.recover_after_account_select, driver)
+        if next_step is None:
+            next_step = await resolve_next_step(driver)
+
+        if not await state_is(state, LogState.busy.state):
+            return
+
+        if not await process_account_next_step(message, state, driver, next_step):
+            await message.answer("Не удалось продолжить после выбора аккаунта", reply_markup=kb_back_only)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logging.exception("Background account select failed")
+        await message.answer("Не удалось продолжить после выбора аккаунта", reply_markup=kb_back_only)
+
+
+async def run_profile_pin_background(message: Message, state: FSMContext, driver, pin_code: str):
+    try:
+        next_step = await asyncio.to_thread(kin.submit_profile_pin, driver, pin_code)
+        if not await state_is(state, LogState.busy.state):
+            return
+
+        if next_step == "profile_pin":
+            await message.answer("PIN-код не подошел. Введите PIN-код еще раз.", reply_markup=kb_back_only)
+            await state.set_state(LogState.profile_pin)
+            return
+
+        if next_step is None:
+            next_step = await resolve_next_step(driver)
+
+        if not await process_phone_next_step(message, state, driver, next_step):
+            await message.answer("Не удалось пройти PIN-код профиля", reply_markup=kb_back_only)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logging.exception("Background profile pin failed")
+        await message.answer("Не удалось пройти PIN-код профиля", reply_markup=kb_back_only)
+
+
 @router.message(CommandStart())
 async def start(message: Message):
     await message.answer(
@@ -250,6 +482,7 @@ async def start(message: Message):
 
 @router.message(F.text == "Вернуться в главное меню")
 async def cancel_main(message: Message, state: FSMContext):
+    await cancel_user_job(message.from_user.id)
     await release_driver(message.from_user.id)
     await release_driver_from_state(state)
     await state.clear()
@@ -258,18 +491,36 @@ async def cancel_main(message: Message, state: FSMContext):
 
 @router.message(F.text == "Начать просмотр")
 async def start_view(message: Message, state: FSMContext):
+    await cancel_user_job(message.from_user.id)
+    await state.update_data(background_mode=False)
+    await state.set_state(LogState.view)
+    await message.answer("Отправьте ссылку на фильм или серию сериала")
+
+
+@router.message(F.text == "Фоновый запуск")
+async def start_view_background(message: Message, state: FSMContext):
+    await cancel_user_job(message.from_user.id)
+    await state.update_data(background_mode=True)
     await state.set_state(LogState.view)
     await message.answer("Отправьте ссылку на фильм или серию сериала")
 
 
 @router.message(LogState.view)
 async def view(message: Message, state: FSMContext):
+    await cancel_user_job(message.from_user.id)
     await release_driver(message.from_user.id)
+    normalized_url = extract_kinopoisk_url_from_message(message)
+    if not normalized_url:
+        await message.answer(
+            "Не вижу корректную ссылку Кинопоиска. Можно отправить как обычную ссылку, так и карточку-превью.",
+            reply_markup=kb_back_only,
+        )
+        return
     await message.answer(
         "Ссылка получена. Выберите, как войти:",
         reply_markup=kb_log_in,
     )
-    await state.update_data(url_mes=message.text)
+    await state.update_data(url_mes=normalized_url)
     await state.set_state(LogState.login)
 
 
@@ -408,6 +659,15 @@ async def phone_confirm(message: Message, state: FSMContext):
         return
 
     dt = await state.get_data()
+    if background_mode_enabled(dt):
+        await start_background_action(
+            message,
+            state,
+            "Открываю страницу и ввожу номер...",
+            run_phone_login_background(message, state, dt["url_mes"], dt["phone"]),
+        )
+        return
+
     await state.set_state(LogState.phone_wait)
     await message.answer("Открываю страницу и ввожу номер...", reply_markup=kb_back_only)
     driver = await asyncio.to_thread(kin.open_film, dt["url_mes"])
@@ -431,6 +691,14 @@ async def phone_wait(message: Message):
     return
 
 
+@router.message(LogState.busy)
+async def busy(message: Message):
+    await message.answer(
+        "Сейчас идет фоновая обработка. Подождите немного или нажмите `Вернуться в главное меню`.",
+        reply_markup=kb_back_only,
+    )
+
+
 @router.message(LogState.phone_captcha)
 async def phone_captcha(message: Message, state: FSMContext):
     dt = await state.get_data()
@@ -448,10 +716,30 @@ async def phone_captcha(message: Message, state: FSMContext):
     if looks_like_account_choice(user_text):
         await message.answer("Сейчас еще не шаг выбора аккаунта. Сначала нужно пройти капчу.", reply_markup=kb_back_only)
         return
+    dt = await state.get_data()
+    background_mode = background_mode_enabled(dt)
     if user_text and user_text.lower() != "готово":
+        if background_mode:
+            await start_background_action(
+                message,
+                state,
+                "Ввожу фразу в браузере и продолжаю...",
+                run_captcha_background(message, state, driver, user_text),
+            )
+            return
+
         await message.answer("Ввожу фразу в браузере и продолжаю...", reply_markup=kb_back_only)
         next_step = await asyncio.to_thread(kin.submit_image_captcha, driver, user_text)
     else:
+        if background_mode:
+            await start_background_action(
+                message,
+                state,
+                "Проверяю, что открылось после капчи...",
+                run_captcha_background(message, state, driver, user_text),
+            )
+            return
+
         await message.answer("Проверяю, что открылось после капчи...", reply_markup=kb_back_only)
         next_step = await asyncio.to_thread(kin.continue_after_manual_step, driver)
 
@@ -475,6 +763,15 @@ async def phone_password(message: Message, state: FSMContext):
     dt = await state.get_data()
     driver = dt.get("driver")
     if not await ensure_driver(message, driver):
+        return
+
+    if background_mode_enabled(dt):
+        await start_background_action(
+            message,
+            state,
+            "Проверяю пароль и продолжаю вход...",
+            run_phone_password_background(message, state, driver, dt["pssw_phone"]),
+        )
         return
 
     next_step = await asyncio.to_thread(kin.submit_phone_password, driver, dt["pssw_phone"])
@@ -508,6 +805,14 @@ async def phone_code(message: Message, state: FSMContext):
     if not await ensure_driver(message, driver):
         return
 
+    if background_mode_enabled(dt):
+        await state.set_state(LogState.busy)
+        start_background_job(
+            message.from_user.id,
+            run_phone_code_background(message, state, driver, dt["one_code_phone"], progress_message),
+        )
+        return
+
     next_step = await asyncio.to_thread(kin.login_code_phone, driver, dt["one_code_phone"])
     if next_step is None:
         next_step = await resolve_next_step(driver)
@@ -524,7 +829,6 @@ async def account_select(message: Message, state: FSMContext):
     dt = await state.get_data()
     driver = dt.get("driver")
     accounts = dt.get("accounts", [])
-    labels = account_labels(accounts)
 
     if not await ensure_driver(message, driver):
         return
@@ -532,20 +836,32 @@ async def account_select(message: Message, state: FSMContext):
     selected = next((account for account in accounts if account["label"] == message.text), None)
     if selected is None:
         if looks_like_phone_code(message.text or ""):
-            await message.answer(
+            await answer_with_accounts(
+                message,
                 "Сейчас нужно выбрать Яндекс-аккаунт кнопкой из списка, а не отправлять код.",
-                reply_markup=kb_accounts(labels),
+                accounts,
             )
             return
         if looks_like_pin(message.text or ""):
-            await message.answer(
+            await answer_with_accounts(
+                message,
                 "Сейчас нужно выбрать Яндекс-аккаунт кнопкой из списка, а не вводить PIN-код.",
-                reply_markup=kb_accounts(labels),
+                accounts,
             )
             return
-        await message.answer(
+        await answer_with_accounts(
+            message,
             "Выберите аккаунт кнопкой из списка.",
-            reply_markup=kb_accounts(labels),
+            accounts,
+        )
+        return
+
+    if background_mode_enabled(dt):
+        await start_background_action(
+            message,
+            state,
+            "Продолжаю вход...",
+            run_account_select_background(message, state, driver, selected["index"]),
         )
         return
 
@@ -580,6 +896,15 @@ async def profile_pin(message: Message, state: FSMContext):
     dt = await state.get_data()
     driver = dt.get("driver")
     if not await ensure_driver(message, driver):
+        return
+
+    if background_mode_enabled(dt):
+        await start_background_action(
+            message,
+            state,
+            "Проверяю PIN-код профиля...",
+            run_profile_pin_background(message, state, driver, dt["profile_pin"]),
+        )
         return
 
     next_step = await asyncio.to_thread(kin.submit_profile_pin, driver, dt["profile_pin"])

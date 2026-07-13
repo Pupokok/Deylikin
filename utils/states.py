@@ -3,6 +3,7 @@ from aiogram.fsm.state import State, StatesGroup
 
 class LogState(StatesGroup):
     view = State()
+    busy = State()
 
     login = State()
     email = State()

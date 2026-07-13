@@ -4,6 +4,7 @@ from aiogram.types import KeyboardButton, ReplyKeyboardMarkup
 kb_client_main = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="Начать просмотр")],
+        [KeyboardButton(text="Фоновый запуск")],
     ],
     resize_keyboard=True,
     input_field_placeholder="Выберите действие из меню",

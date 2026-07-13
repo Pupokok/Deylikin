@@ -853,13 +853,18 @@ def finish_after_login(driver, profile_pin=None):
     return None
 
 
-def open_film(url):
+def open_film(url, headless=False):
     options = webdriver.ChromeOptions()
     options.add_argument(f"user-agent={uas()['user-agent']}")
     options.add_argument("--window-size=1400,1000")
     options.add_argument("--lang=ru-RU")
+    if headless:
+        options.add_argument("--headless=new")
+        options.add_argument("--disable-gpu")
+        options.add_argument("--mute-audio")
     driver = webdriver.Chrome(options=options)
-    driver.maximize_window()
+    if not headless:
+        driver.maximize_window()
     driver.get(url)
     logging.info("Site loaded.")
     wait_document_ready(driver)
